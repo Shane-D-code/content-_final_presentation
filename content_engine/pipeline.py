@@ -221,7 +221,13 @@ class ContentEngine:
         if image_paths:
             cal = self.quality_assessor.calibrate_batch(image_paths)
             if cal.get("calibrated"):
-                _log.info("thresholds_calibrated", **{k: v for k, v in cal.items() if k != "calibrated"})
+                _log.info(
+                    "thresholds_calibrated",
+                    blur_threshold=cal.get("blur_threshold"),
+                    brightness_center=cal.get("brightness_center"),
+                    brightness_tolerance=cal.get("brightness_tolerance"),
+                    sample_size=cal.get("sample_size"),
+                )
 
         all_assets: List[AssetMetadata] = []
         for path in asset_list:

@@ -19,6 +19,7 @@ import mimetypes
 import io
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -30,6 +31,8 @@ import uvicorn
 
 from config import settings
 from api.logger import get_logger, request_id_var, setup_logging
+from api.utils import safe_jsonify
+
 
 # Initialise structured logging before any logger.* calls
 setup_logging(
@@ -281,7 +284,7 @@ def _is_valid_video_bytes(data: bytes, suffix: str) -> bool:
     """
     Write bytes to a temp file and run video validation.
     """
-    tmp_path: Path | None = None
+    tmp_path: Optional[Path] = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix or ".mp4") as tmp:
             tmp.write(data)
@@ -424,8 +427,8 @@ async def validate_upload(file: UploadFile) -> Path:
         detected_mime = file.content_type or "application/octet-stream"
     declared_mime = file.content_type or "application/octet-stream"
 
-    resolved_kind: str | None = None
-    resolved_mime: str | None = None
+    resolved_kind: Optional[str] = None
+    resolved_mime: Optional[str] = None
 
     # Fast-path: explicitly allowed MIME list.
     if detected_mime in allowed_mimes:
@@ -652,7 +655,8 @@ async def run_pipeline(
         from content_engine import ContentEngine
         engine     = ContentEngine(event_description=event_description)
         selections = engine.select_assets(paths)
-        return {"event": event_description, "total": len(selections), "selections": _serialise_selections(selections)}
+        return safe_jsonify({"event": event_description, "total": len(selections), "selections": _serialise_selections(selections)})
+
     except Exception as e:
         logger.error(f"Pipeline failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -817,7 +821,7 @@ async def run_generate_fast(
                 parsed_brands,
                 selected_brand,
                 {
-                    "similarity_threshold": 0.60,
+                    "similarity_threshold": 0.45,
                     "use_llm": False,
                     "source_root": str(source_root) if source_root else "",
                 },
@@ -852,62 +856,144 @@ async def run_generate_fast(
 
 # ── Job status & result ───────────────────────────────────────────────────────
 
+def _try_load_job_from_redis(job_id: str) -> Optional[dict]:
+    """Read job status/progress from Redis written by Celery tasks."""
+    try:
+        import redis
+        import json as _json
+        from config import settings as _settings
+
+        r = redis.from_url(_settings.redis_url, socket_connect_timeout=1)
+        data = r.get(f"job:{job_id}")
+        if not data:
+            return None
+        if isinstance(data, bytes):
+            data = data.decode("utf-8", errors="ignore")
+        payload = _json.loads(data)
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
 @app.get("/api/jobs/{job_id}/status")
 async def job_status(job_id: str):
     """
     Poll job status. Works for both Celery and APScheduler jobs.
     Returns: {job_id, status, progress: {step, pct}, backend, error?}
     """
-    # APScheduler in-memory store (checked first — faster)
-    from api.scheduler import get_job
-    job = get_job(job_id)
-    if job:
-        return {
-            "job_id":   job_id,
-            "status":   job["status"],
-            "progress": job.get("progress", {}),
-            "backend":  "apscheduler",
-            "error":    job.get("error"),
-        }
+    # 1) Redis — most up-to-date, written by Celery tasks
+    redis_job = _try_load_job_from_redis(job_id)
+    if redis_job and redis_job.get("status"):
+        return safe_jsonify({
+            "job_id": job_id,
+            "status": redis_job.get("status"),
+            "progress": redis_job.get("progress", {}) or {},
+            "backend": "redis",
+            "error": redis_job.get("error"),
+            "result": redis_job.get("result"),
+        })
 
-    # Celery result backend
+    # 2) Celery AsyncResult state (fallback)
     try:
         from celery.result import AsyncResult
         from api.worker import celery_app
         result = AsyncResult(job_id, app=celery_app)
         info   = result.info or {}
-        return {
+        return safe_jsonify({
             "job_id":   job_id,
             "status":   result.state,
             "progress": info if isinstance(info, dict) else {},
             "backend":  "celery",
             "error":    str(info) if result.state == "FAILURE" else None,
-        }
+        })
+    except Exception:
+        # 3) APScheduler in-memory store (fallback for scheduler jobs)
+        from api.scheduler import get_job
+        job = get_job(job_id)
+        if job:
+            return safe_jsonify({
+                "job_id":   job_id,
+                "status":   job["status"],
+                "progress": job.get("progress", {}),
+                "backend":  "apscheduler",
+                "error":    job.get("error"),
+            })
+        raise
     except Exception as e:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found: {e}")
 
 
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str):
+    """Cancel a stuck job (Celery revoke + mark Redis)."""
+    # Cancel Celery job (best-effort)
+    try:
+        from celery.result import AsyncResult
+        from api.worker import celery_app
+        result = AsyncResult(job_id, app=celery_app)
+        result.revoke(terminate=True)
+    except Exception:
+        pass
+
+    # Mark Redis job state for UI
+    try:
+        import redis
+        import json
+        from config import settings as _settings
+        r = redis.from_url(_settings.redis_url, socket_connect_timeout=1)
+        payload = {"status": "cancelled", "error": "Cancelled by user"}
+        r.setex(f"job:{job_id}", 86400, json.dumps(payload))
+    except Exception:
+        pass
+
+    return safe_jsonify({"job_id": job_id, "status": "cancelled"})
+
+
 @app.get("/api/jobs/{job_id}/result")
 async def job_result(job_id: str):
-    """Retrieve completed job result (both backends)."""
-    # APScheduler store
+    """Retrieve completed job result (both backends).
+
+    Priority order:
+      1) Redis payload written by workers (CELERY) — if status=SUCCESS and result exists.
+      2) APScheduler in-memory store.
+      3) Celery AsyncResult.
+    """
+
+    # 1) Redis (most reliable if job:{job_id} exists)
+    redis_job = _try_load_job_from_redis(job_id)
+    if redis_job and redis_job.get("status") in ("SUCCESS", "completed"):
+        # Redis payloads may store the full output under `result`.
+        redis_result = redis_job.get("result")
+        if redis_result is not None:
+            return safe_jsonify(redis_result)
+
+        # If status is SUCCESS but result is missing, do not lie to the frontend.
+        # Return a consistent terminal error.
+        raise HTTPException(
+            status_code=500,
+            detail="Job marked SUCCESS but no result payload found in Redis.",
+        )
+
+    # 2) APScheduler store
     from api.scheduler import get_job
     job = get_job(job_id)
     if job:
         if job["status"] == "completed":
-            return job["result"]
+            return safe_jsonify(job["result"])
+
         elif job["status"] == "failed":
             raise HTTPException(status_code=500, detail=job.get("error", "Job failed"))
         else:
             return {"job_id": job_id, "status": job["status"], "message": "Job not yet complete"}
 
-    # Celery
+    # 3) Celery
     try:
         from celery.result import AsyncResult
         from api.worker import celery_app
         result = AsyncResult(job_id, app=celery_app)
         if result.state == "SUCCESS":
-            return result.result
+            return safe_jsonify(result.result)
+
         elif result.state == "FAILURE":
             raise HTTPException(status_code=500, detail=str(result.info))
         else:
@@ -916,6 +1002,7 @@ async def job_result(job_id: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=404, detail=str(e))
+
 
 
 # ── WebSocket — real-time job updates ─────────────────────────────────────────
@@ -962,7 +1049,7 @@ async def websocket_endpoint(websocket: WebSocket, job_id: str):
     try:
         while True:
             status_data = await job_status(job_id)
-            await websocket.send_json(status_data)
+            await websocket.send_json(safe_jsonify(status_data))
             if status_data.get("status") in ("completed", "SUCCESS", "failed", "FAILURE"):
                 break
             await asyncio.sleep(1)
@@ -988,26 +1075,51 @@ async def get_enhanced_assets(
     top_n_overall: int = 10,
     top_n_per_category: int = 3
 ):
-    """Returns deduplicated top assets + per-category with layout metadata"""
+    """Returns deduplicated top assets + per-category with layout metadata."""
     from pathlib import Path
     from PIL import Image
     import imagehash
 
-    from api.scheduler import get_job
-    job_data = get_job(job_id)
+    # 1) Redis payload first (written by Celery workers)
+    job_data = None
+    redis_job = _try_load_job_from_redis(job_id)
+    if redis_job:
+        # The Redis payload format is: {status, progress, backend, result, ...}
+        # where `result` contains the full completed payload.
+        if redis_job.get("status") in ("SUCCESS", "completed"):
+            job_data = redis_job.get("result")
+
+    # 2) APScheduler fallback
+    if not job_data:
+        from api.scheduler import get_job
+        scheduler_job = get_job(job_id)
+        if scheduler_job:
+            if scheduler_job.get("status") == "completed":
+                job_data = scheduler_job.get("result")
+            elif scheduler_job.get("status") == "failed":
+                raise HTTPException(status_code=500, detail=scheduler_job.get("error", "Job failed"))
+            else:
+                job_data = None
+
+    # 3) Celery AsyncResult fallback
     if not job_data:
         try:
             from celery.result import AsyncResult
             from api.worker import celery_app
             result = AsyncResult(job_id, app=celery_app)
             if result.ready():
-                job_data = {"status": "completed", "result": result.result, "assets": []}
+                # Depending on task, result may either be full payload or only assets.
+                job_data = result.result
             else:
                 raise HTTPException(400, "Job not completed yet")
+        except HTTPException:
+            raise
         except Exception as e:
             raise HTTPException(404, "Job not found") from e
 
-    all_assets = list(job_data.get('assets') or [])
+    # Normalize assets list
+    # Completed job payloads usually store assets under `assets`.
+    all_assets = list((job_data or {}).get('assets') or [])
 
     has_real_scores = any(a.get('final_score', 0) > 0.0 and a.get('final_score', 0) != 0.7 for a in all_assets[:5])
     if not has_real_scores:
@@ -1023,6 +1135,7 @@ async def get_enhanced_assets(
                 'pending_processing': True
             }
         }
+
 
     all_assets.sort(key=lambda x: x.get('final_score', 0), reverse=True)
 
@@ -1377,8 +1490,9 @@ async def generate_custom(request: CustomGenerateRequest):
             except Exception:
                 pass
     
-    return {
+    return safe_jsonify({
         'job_id': request.job_id,
+
         'output_dir': str(output_dir),
         'linkedin_layout': request.linkedin_layout,
         'story_layout': request.story_layout,
@@ -1388,7 +1502,7 @@ async def generate_custom(request: CustomGenerateRequest):
         'event': job_data.get('event_name', 'Event'),
         'files': output_files,
         'captions': captions
-    }
+    })
 
 
 class LayoutPreviewRequest(BaseModel):
@@ -1415,7 +1529,8 @@ async def get_layout_preview(request: LayoutPreviewRequest):
 
     # Check cache first
     if cache_key in _preview_cache:
-        return {"preview_url": _preview_cache[cache_key]}
+        return safe_jsonify({"preview_url": _preview_cache[cache_key]})
+
 
     # Get job data from APScheduler or Redis
     from api.scheduler import get_job
@@ -1433,12 +1548,14 @@ async def get_layout_preview(request: LayoutPreviewRequest):
             selected_paths.append(asset_path)
 
     if not selected_paths:
-        return {"preview_url": None, "error": "No assets selected"}
+        return safe_jsonify({"preview_url": None, "error": "No assets selected"})
+
 
     # Validate paths exist
     valid_paths = [p for p in selected_paths if Path(p).exists()]
     if not valid_paths:
-        return {"preview_url": None, "error": "No valid assets found"}
+        return safe_jsonify({"preview_url": None, "error": "No valid assets found"})
+
 
     assembler = None
     try:
@@ -1473,17 +1590,200 @@ async def get_layout_preview(request: LayoutPreviewRequest):
             del _preview_cache[first_key]
         _preview_cache[cache_key] = preview_url
 
-        return {"preview_url": preview_url}
+        return safe_jsonify({"preview_url": preview_url})
+
 
     except Exception as e:
         logger.error(f"Preview generation failed: {e}")
-        return {"preview_url": None, "error": str(e)}
+        return safe_jsonify({"preview_url": None, "error": str(e)})
+
+
+
+@app.get("/api/jobs/{job_id}/case-study/enriched")
+async def get_enriched_case_study(job_id: str):
+    """Returns structured, enriched case study data for the frontend report."""
+    from api.scheduler import get_job
+    from collections import defaultdict
+    import traceback
+
+    try:
+        job_data = get_job(job_id)
+        if not job_data:
+            try:
+                from celery.result import AsyncResult
+                from api.worker import celery_app
+                result = AsyncResult(job_id, app=celery_app)
+                if result.ready():
+                    job_data = {"status": "completed", "result": result.result, "assets": []}
+                else:
+                    raise HTTPException(400, "Job not completed yet")
+            except Exception as e:
+                raise HTTPException(404, "Job not found") from e
+
+        if job_data.get('status') not in ('completed', 'SUCCESS'):
+            raise HTTPException(400, "Job not completed yet")
+
+        all_assets = list(job_data.get('assets') or [])
+        total_assets = len(all_assets)
+        has_real_scores = any(a.get('final_score', 0) > 0.0 and a.get('final_score', 0) != 0.7 for a in all_assets[:5])
+
+        avg_quality_score = 0.0
+        avg_aesthetic_score = 0.0
+        avg_face_count = 0
+        category_distribution = defaultdict(int)
+        top_assets = []
+        rejected_assets = []
+
+        if all_assets:
+            def _to_float(v, default: float = 0.0) -> float:
+                try:
+                    if v is None:
+                        return default
+                    return float(v)
+                except Exception:
+                    return default
+
+            def _to_int(v, default: int = 0) -> int:
+                try:
+                    if v is None:
+                        return default
+                    return int(v)
+                except Exception:
+                    return default
+
+            quality_scores: list[float] = []
+            aesthetic_scores: list[float] = []
+            face_counts: list[int] = []
+
+            category_keywords = {
+                'stage': ['stage', 'presentation', 'podium', 'speaker', 'keynote', 'talk', 'lecture', 'platform'],
+                'booth': ['booth', 'exhibit', 'display', 'stand', 'kiosk', 'table', 'setup', 'counter'],
+                'crowd': ['crowd', 'audience', 'people', 'attendees', 'mass', 'gathering', 'spectators', 'viewers'],
+                'speakers': ['speaker', 'presenter', 'host', 'moderator', 'panel', 'lecturer', 'guest'],
+                'networking': ['networking', 'conversation', 'group', 'meeting', 'handshake', 'chat', 'discussion', 'interaction'],
+                'awards': ['award', 'trophy', 'winner', 'prize', 'ceremony', 'medal', 'recognition'],
+            }
+
+            for asset in all_assets:
+                try:
+                    final_score = _to_float(asset.get('final_score', 0), 0.0)
+
+                    # If quality_score/aesthetic_score are missing, use final_score as fallback
+                    qs = asset.get('quality_score', None)
+                    aes = asset.get('aesthetic_score', None)
+                    qs = _to_float(qs, final_score * 0.8)
+                    aes = _to_float(aes, final_score * 0.7)
+
+                    face_count = _to_int(asset.get('face_count', 0), 0)
+
+                    quality_scores.append(qs)
+                    aesthetic_scores.append(aes)
+                    face_counts.append(face_count)
+
+                    # Determine category
+                    raw_concepts = asset.get('scene_concepts', [])
+                    if raw_concepts is None:
+                        raw_concepts = []
+                    if not isinstance(raw_concepts, list):
+                        raw_concepts = [str(raw_concepts)]
+
+                    concepts_str = ' '.join([str(c) for c in raw_concepts]).lower()
+                    asset_category = 'other'
+                    for cat, keywords in category_keywords.items():
+                        if any(kw in concepts_str for kw in keywords):
+                            asset_category = cat
+                            break
+                    category_distribution[asset_category] += 1
+
+                    # Build asset info
+                    asset_path = asset.get('path', '')
+                    asset_info = {
+                        'id': asset.get('id', ''),
+                        'url': f"/uploads/{Path(asset_path).name}" if asset_path else '',
+                        'filename': asset.get('filename', ''),
+                        'score': final_score,
+                        'quality_score': qs,
+                        'aesthetic_score': aes,
+                        'faces': face_count,
+                        'concepts': (raw_concepts[:3] if raw_concepts else []),
+                        'category': asset_category,
+                        'low_confidence': final_score < 0.5
+                    }
+
+                    if final_score >= 0.5:
+                        top_assets.append(asset_info)
+                    else:
+                        rejected_assets.append(asset_info)
+                except Exception:
+                    # Skip problematic asset instead of failing the whole endpoint
+                    continue
+
+            avg_quality_score = sum(quality_scores) / len(quality_scores) if quality_scores else 0.0
+            avg_aesthetic_score = sum(aesthetic_scores) / len(aesthetic_scores) if aesthetic_scores else 0.0
+            avg_face_count = sum(face_counts) / len(face_counts) if face_counts else 0.0
+
+            # Sort top assets by score
+            top_assets.sort(key=lambda x: _to_float(x.get('score', 0), 0.0), reverse=True)
+            rejected_assets.sort(key=lambda x: _to_float(x.get('score', 0), 0.0), reverse=True)
+
+
+        return {
+            'job_id': job_id,
+            'event_name': job_data.get('event_name', 'Event'),
+            'date': job_data.get('updated_at', datetime.now().isoformat()),
+            'total_assets': total_assets,
+            'selected_assets_count': len(top_assets),
+            'avg_quality_score': avg_quality_score,
+            'avg_aesthetic_score': avg_aesthetic_score,
+            'avg_face_count': avg_face_count,
+            'category_distribution': dict(category_distribution),
+            'duplicates_removed': 0,
+            'low_confidence_count': len(rejected_assets),
+            'top_assets': top_assets[:10],
+            'rejected_assets_sample': rejected_assets[:5],
+            'brand_segregation': None,
+            'processing_time_seconds': 0,
+            'selection_logic_summary': 'Assets scored on technical quality, aesthetic quality, face presence, and event-concept relevance.',
+            'has_real_scores': bool(has_real_scores)
+        }
+    except Exception as e:
+        logger.error(f"Enriched case study failed for job {job_id}: {e}")
+        logger.error(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 # Add GFF router
 from api.gff_routes import router as gff_router
 
 app.include_router(gff_router)
+
+# ── Brand threshold control ────────────────────────────────────────────────────
+
+class BrandThresholdRequest(BaseModel):
+    threshold: float
+
+
+@app.post("/api/brand/threshold/{job_id}")
+async def set_brand_threshold(job_id: str, req: BrandThresholdRequest):
+    """Set custom brand similarity threshold for a specific job (0.30-0.80)."""
+    if req.threshold < 0.30 or req.threshold > 0.80:
+        raise HTTPException(
+            status_code=400,
+            detail="Threshold must be between 0.30 and 0.80"
+        )
+    from api.scheduler import set_job_threshold
+    set_job_threshold(job_id, req.threshold)
+    logger.info("brand_threshold_set", job_id=job_id, threshold=req.threshold)
+    return {"job_id": job_id, "threshold": req.threshold}
+
+
+@app.get("/api/brand/threshold/{job_id}")
+async def get_brand_threshold(job_id: str):
+    """Get the current brand similarity threshold for a job."""
+    from api.scheduler import get_job_threshold
+    from config import settings
+    threshold = get_job_threshold(job_id, default=settings.brand_similarity_threshold)
+    return {"job_id": job_id, "threshold": threshold}
 
 # ── Synchronous generate (testing / small batches) ────────────────────────────
 
@@ -1560,7 +1860,8 @@ async def _sync_generate(paths, event_name, event_description):
         orch    = ContentOrchestrator(event_name=event_name, event_description=event_description)
         out_dir = orch.run(str(tmp_dir), output_root=str(settings.output_dir))
         output_files = {f.name: str(f.resolve()) for f in sorted(out_dir.iterdir()) if f.is_file()}
-        return {"event": event_name, "output_dir": str(out_dir.resolve()), "files": output_files}
+        return safe_jsonify({"event": event_name, "output_dir": str(out_dir.resolve()), "files": output_files})
+
     except Exception as e:
         logger.error(f"Generate failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))

@@ -58,13 +58,13 @@ class BrandSegregator:
     The threshold prevents false positives when no brand clearly matches.
     """
 
-    DEFAULT_THRESHOLD = 0.60  # Minimum similarity to assign a brand
+    DEFAULT_THRESHOLD = 0.45  # Minimum similarity to assign a brand
     MIN_MATCHING_ASSETS = 5  # Minimum assets per brand for valid output
 
     def __init__(
         self,
         brands: List[Tuple[str, str, List[str]]],  # List of (brand_id, brand_name, render_paths)
-        similarity_threshold: float = 0.60,
+        similarity_threshold: float = 0.45,
     ):
         """
         Initialize brand segregator.

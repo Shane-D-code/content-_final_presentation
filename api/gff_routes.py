@@ -108,7 +108,7 @@ class GFFProcessRequest(BaseModel):
     asset_folder: str
     event_name: str = "GFF 2025"
     brands: List[BrandDef]
-    similarity_threshold: float = 0.60
+    similarity_threshold: float = 0.45
     use_llm: bool = False
     event_date: str = ""
     output_root: str = "output"
@@ -221,7 +221,7 @@ async def process_gff_upload(
     files: List[UploadFile] = File(...),
     brands_json: str = Form(...),
     event_name: str = Form("GFF 2025"),
-    similarity_threshold: float = Form(0.60),
+    similarity_threshold: float = Form(0.45),
     use_llm: bool = Form(False),
     event_date: str = Form(""),
     output_root: str = Form("output"),

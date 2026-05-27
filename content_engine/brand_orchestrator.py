@@ -174,7 +174,7 @@ class BrandOrchestrator:
         Returns:
             Path to the output directory.
         """
-        _log.info("brand_pipeline_start", event=self.event_name, assets=asset_folder)
+        _log.info("brand_pipeline_start", event_name=self.event_name, assets=asset_folder)
 
         # ── Step 1: Discover assets ─────────────────────────────────────────────
         assets = _discover_assets(asset_folder)

@@ -59,7 +59,7 @@ class GFFOrchestrator:
         self,
         event_name: str,
         brands: List[Tuple[str, str, List[str]]],
-        similarity_threshold: float = 0.60,
+        similarity_threshold: float = 0.45,
         use_llm: bool = False,
     ):
         self.event_name = event_name
@@ -83,7 +83,7 @@ class GFFOrchestrator:
         """
         Full pipeline. Returns output directory path.
         """
-        _log.info("gff_pipeline_start", event=self.event_name)
+        _log.info("gff_pipeline_start", event_name=self.event_name)
 
         images, videos = _discover(asset_folder)
         _log.info("assets_found", images=len(images), videos=len(videos))
@@ -229,11 +229,15 @@ class GFFOrchestrator:
         report = {
             "event_name": self.event_name,
             "timestamp": datetime.now().isoformat(),
-            "brands": {
-                bid: {"photo_count": len(paths), "result": brand_results.get(bid, {})}
-                for bid, paths in segregation.items()
-            },
+            "brands": {}
         }
+        for brand_id, assets in segregation.items():
+            report["brands"][brand_id] = {
+                "photo_count": len(assets),
+                "count": len(assets),
+                "assets": [str(a) for a in assets],
+                "result": brand_results.get(brand_id, {})
+            }
         (out_dir / "selection_report.json").write_text(
             json.dumps(report, indent=2), encoding="utf-8"
         )

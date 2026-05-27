@@ -24,6 +24,60 @@ import structlog
 request_id_var: ContextVar[str] = ContextVar("request_id", default="")
 
 
+class SafeBoundLogger:
+    """
+    Wrapper around structlog BoundLogger that prevents reserved `event` kwarg
+    collisions (e.g. logger.info("msg", event="...")).
+    """
+
+    _METHODS = {"debug", "info", "warning", "error", "exception", "critical"}
+
+    def __init__(self, logger):
+        self._logger = logger
+
+    def _normalize_kwargs(self, kwargs):
+        if "event" in kwargs:
+            event_value = kwargs.pop("event")
+            if "event_name" not in kwargs:
+                kwargs["event_name"] = event_value
+            else:
+                kwargs["event_value"] = event_value
+        return kwargs
+
+    def _call(self, method: str, event, *args, **kwargs):
+        return getattr(self._logger, method)(event, *args, **self._normalize_kwargs(kwargs))
+
+    def debug(self, event, *args, **kwargs):
+        return self._call("debug", event, *args, **kwargs)
+
+    def info(self, event, *args, **kwargs):
+        return self._call("info", event, *args, **kwargs)
+
+    def warning(self, event, *args, **kwargs):
+        return self._call("warning", event, *args, **kwargs)
+
+    def error(self, event, *args, **kwargs):
+        return self._call("error", event, *args, **kwargs)
+
+    def exception(self, event, *args, **kwargs):
+        return self._call("exception", event, *args, **kwargs)
+
+    def critical(self, event, *args, **kwargs):
+        return self._call("critical", event, *args, **kwargs)
+
+    def bind(self, *args, **kwargs):
+        return SafeBoundLogger(self._logger.bind(*args, **kwargs))
+
+    def new(self, *args, **kwargs):
+        return SafeBoundLogger(self._logger.new(*args, **kwargs))
+
+    def unbind(self, *keys):
+        return SafeBoundLogger(self._logger.unbind(*keys))
+
+    def __getattr__(self, item):
+        return getattr(self._logger, item)
+
+
 def get_request_id() -> str:
     return request_id_var.get() or str(uuid.uuid4())[:8]
 
@@ -86,6 +140,6 @@ def setup_logging(log_level: str = "INFO", json_output: bool = True) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
-def get_logger(name: str) -> structlog.stdlib.BoundLogger:
+def get_logger(name: str):
     """Return a bound structlog logger for the given module name."""
-    return structlog.get_logger(name)
+    return SafeBoundLogger(structlog.get_logger(name))

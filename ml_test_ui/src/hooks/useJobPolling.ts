@@ -38,9 +38,19 @@ export function useJobPolling(
     }
 
     let cancelled = false
+    let retries = 0
+    const MAX_RETRIES = 150 // 150 * 2s = 300s = 5 minutes
 
     const poll = async () => {
       if (cancelled) return
+      retries += 1
+
+      if (retries > MAX_RETRIES) {
+        stopPolling()
+        onFailRef.current?.('Job timed out. Please try again.')
+        return
+      }
+
       try {
         const s = await getJobStatus(jobId)
         if (cancelled) return
@@ -66,6 +76,7 @@ export function useJobPolling(
       stopPolling()
     }
   }, [jobId, stopPolling])
+
 
   const pct  = status?.progress?.pct  ?? _toPct(status?.status)
   const step = status?.progress?.step ?? _toStep(status?.status)

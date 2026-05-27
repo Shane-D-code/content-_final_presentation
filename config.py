@@ -54,6 +54,9 @@ class Settings:
         self.quality_min_score: float          = float(os.getenv("QUALITY_MIN_SCORE", "0.30"))
         self.quality_blur_threshold: float     = float(os.getenv("QUALITY_BLUR_THRESHOLD", "300"))
         self.face_size_weight_threshold: float = float(os.getenv("FACE_SIZE_WEIGHT_THRESHOLD", "0.05"))
+        self.brand_similarity_threshold: float = float(os.getenv("BRAND_SIMILARITY_THRESHOLD", "0.45"))
+        self.brand_use_logo_detection: bool    = os.getenv("BRAND_USE_LOGO_DETECTION", "true").lower() == "true"
+        self.brand_use_llm_fallback: bool      = os.getenv("BRAND_USE_LLM_FALLBACK", "true").lower() == "true"
 
         # ── Redis ─────────────────────────────────────────────────────────────
         self.redis_url: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")

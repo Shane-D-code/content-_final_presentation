@@ -133,6 +133,38 @@ def get_scheduler() -> BackgroundScheduler:
     return _scheduler
 
 
+# ── Per-job threshold storage ──────────────────────────────────────────────────
+_job_thresholds: Dict[str, float] = {}
+
+def set_job_threshold(job_id: str, threshold: float) -> None:
+    """Set a custom brand similarity threshold for a specific job."""
+    _job_thresholds[job_id] = threshold
+    # Also save to Redis if available
+    r = _get_redis_client()
+    if r:
+        try:
+            r.setex(f"job:threshold:{job_id}", 86400, json.dumps(threshold))
+        except Exception as e:
+            logger.warning("redis_threshold_save_failed", job_id=job_id, error=str(e))
+
+def get_job_threshold(job_id: str, default: float = 0.60) -> float:
+    """Get the brand similarity threshold for a job, falling back to default."""
+    if job_id in _job_thresholds:
+        return _job_thresholds[job_id]
+    # Check Redis
+    r = _get_redis_client()
+    if r:
+        try:
+            data = r.get(f"job:threshold:{job_id}")
+            if data:
+                threshold = json.loads(data)
+                _job_thresholds[job_id] = threshold
+                return threshold
+        except Exception as e:
+            logger.warning("redis_threshold_load_failed", job_id=job_id, error=str(e))
+    return default
+
+
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
 def _new_job(job_type: str, asset_paths: list = None, event_name: str = "", event_description: str = "") -> str:
@@ -201,6 +233,8 @@ def _run_pipeline(job_id: str, asset_paths: list, event_description: str) -> Non
                     "path": path,
                     "filename": metadata.path.split("/")[-1],
                     "final_score": metadata.final_score,
+                    "quality_score": metadata.quality_score,
+                    "aesthetic_score": metadata.aesthetic_score,
                     "scene_concepts": metadata.scene_concepts,
                     "face_count": metadata.face_count,
                 })
@@ -211,6 +245,8 @@ def _run_pipeline(job_id: str, asset_paths: list, event_description: str) -> Non
                     "path": path,
                     "filename": Path(path).name,
                     "final_score": 0.0,
+                    "quality_score": 0.0,
+                    "aesthetic_score": 0.0,
                     "scene_concepts": [],
                     "face_count": 0,
                 })
@@ -298,6 +334,8 @@ def _run_generate(
                     "path": path,
                     "filename": metadata.path.split("/")[-1],
                     "final_score": metadata.final_score,
+                    "quality_score": metadata.quality_score,
+                    "aesthetic_score": metadata.aesthetic_score,
                     "scene_concepts": metadata.scene_concepts,
                     "face_count": metadata.face_count,
                 })
@@ -307,6 +345,8 @@ def _run_generate(
                     "path": path,
                     "filename": Path(path).name,
                     "final_score": 0.0,
+                    "quality_score": 0.0,
+                    "aesthetic_score": 0.0,
                     "scene_concepts": [],
                     "face_count": 0,
                 })

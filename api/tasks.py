@@ -133,6 +133,19 @@ def _safe_id(value: str) -> str:
     return re.sub(r"[^\w\-]", "_", value).strip("_")
 
 
+def _get_brand_counts_from_disk(out_dir: Path):
+    brand_counts = {}
+    for folder in out_dir.iterdir():
+        if folder.is_dir() and folder.name != "unmatched":
+            imgs = [f for f in folder.glob("*.*")
+                    if f.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp')]
+            if imgs:
+                brand_counts[folder.name] = len(imgs)
+    unmatched_dir = out_dir / "unmatched"
+    unmatched = len(list(unmatched_dir.glob("*.*"))) if unmatched_dir.exists() else 0
+    return brand_counts, unmatched
+
+
 # ── Task 1: Full pipeline (ML selection only) ─────────────────────────────────
 
 @celery_app.task(
@@ -158,7 +171,10 @@ def run_pipeline_task(
         Serialisable dict with selection results.
     """
     from datetime import datetime
+
     _update(self, "loading_models", 5)
+
+
     logger.info("pipeline_task_start", job_id=self.request.id, assets=len(asset_paths))
 
     # Initialize job data for Redis
@@ -252,12 +268,13 @@ def run_pipeline_task(
 
         return final_result
 
-    except SoftTimeLimitExceeded:
+    except SoftTimeLimitExceeded as exc:
         logger.error("pipeline_task_timeout", job_id=self.request.id)
         job_data.update({
-            "status": "FAILURE",
-            "error": "Task timed out",
-            "updated_at": datetime.utcnow().isoformat() if 'datetime' in globals() else None,
+            "status": "failed",
+            "error": "Job exceeded time limit",
+            "traceback": traceback.format_exc(),
+            "updated_at": datetime.utcnow().isoformat(),
         })
         _save_job_to_redis(self.request.id, job_data)
         raise
@@ -270,9 +287,10 @@ def run_pipeline_task(
             traceback=traceback.format_exc(),
         )
         job_data.update({
-            "status": "FAILURE",
+            "status": "failed",
             "error": str(exc),
-            "updated_at": datetime.utcnow().isoformat() if 'datetime' in globals() else None,
+            "traceback": traceback.format_exc(),
+            "updated_at": datetime.utcnow().isoformat(),
         })
         _save_job_to_redis(self.request.id, job_data)
         raise  # Celery marks task as FAILURE
@@ -306,6 +324,7 @@ def run_generate_task(
     """
     from datetime import datetime
     _update(self, "loading_models", 5)
+
     logger.info("generate_task_start", job_id=self.request.id, assets=len(asset_paths))
 
     # Initialize job data for Redis
@@ -408,12 +427,13 @@ def run_generate_task(
 
         return final_result
 
-    except SoftTimeLimitExceeded:
+    except SoftTimeLimitExceeded as exc:
         logger.error("generate_task_timeout", job_id=self.request.id)
         job_data.update({
-            "status": "FAILURE",
-            "error": "Task timed out",
-            "updated_at": datetime.utcnow().isoformat() if 'datetime' in globals() else None,
+            "status": "failed",
+            "error": "Job exceeded time limit",
+            "traceback": traceback.format_exc(),
+            "updated_at": datetime.utcnow().isoformat(),
         })
         _save_job_to_redis(self.request.id, job_data)
         raise
@@ -426,9 +446,10 @@ def run_generate_task(
             traceback=traceback.format_exc(),
         )
         job_data.update({
-            "status": "FAILURE",
+            "status": "failed",
             "error": str(exc),
-            "updated_at": datetime.utcnow().isoformat() if 'datetime' in globals() else None,
+            "traceback": traceback.format_exc(),
+            "updated_at": datetime.utcnow().isoformat(),
         })
         _save_job_to_redis(self.request.id, job_data)
         raise
@@ -624,10 +645,15 @@ def run_gff_generate_task(
             str(tmp_dir),
             [BrandDef(brand_id=bid, brand_name=name, render_paths=paths) for bid, name, paths in brand_defs],
         )
+        
+        # Get job-specific threshold if available, fall back to config
+        from api.scheduler import get_job_threshold
+        from config import settings
+        job_threshold = get_job_threshold(self.request.id, default=settings.brand_similarity_threshold)
         orch = GFFOrchestrator(
             event_name=event_name,
             brands=[(b.brand_id, b.brand_name, b.render_paths) for b in normalised],
-            similarity_threshold=float(options.get("similarity_threshold", 0.60)),
+            similarity_threshold=job_threshold,
             use_llm=bool(options.get("use_llm", False)),
         )
 
@@ -640,18 +666,23 @@ def run_gff_generate_task(
 
         _update(self, "finalising", 95, job_data)
         report_path = out_dir / "selection_report.json"
-        report = json.loads(report_path.read_text()) if report_path.exists() else {}
-        brand_counts = {
-            bid: info.get("photo_count", 0)
-            for bid, info in report.get("brands", {}).items()
-            if bid != "unmatched"
-        }
-        brand_results = {
-            bid: info.get("result", {})
-            for bid, info in report.get("brands", {}).items()
-            if bid != "unmatched"
-        }
-        unmatched = report.get("brands", {}).get("unmatched", {}).get("photo_count", 0)
+        brand_counts = {}
+        unmatched_count = 0
+        brand_results = {}
+
+        if report_path.exists():
+            report = json.loads(report_path.read_text())
+            
+            if isinstance(report, dict) and "brands" in report:
+                for bid, info in report["brands"].items():
+                    if bid != "unmatched":
+                        brand_counts[bid] = info.get("photo_count", info.get("count", 0))
+                        brand_results[bid] = info.get("result", {})
+                unmatched_count = report["brands"].get("unmatched", {}).get("photo_count", 0)
+            else:
+                brand_counts, unmatched_count = _get_brand_counts_from_disk(out_dir)
+        else:
+            brand_counts, unmatched_count = _get_brand_counts_from_disk(out_dir)
 
         payload = _output_payload(out_dir)
         payload.update({
@@ -661,7 +692,7 @@ def run_gff_generate_task(
             "selected_brand": _safe_id(selected_brand) if selected_brand else "",
             "brand_counts": brand_counts,
             "brand_results": brand_results,
-            "unmatched_count": unmatched,
+            "unmatched_count": unmatched_count,
         })
         logger.info("gff_generate_task_done", job_id=self.request.id, brands=len(brand_counts))
 
@@ -684,11 +715,13 @@ def run_gff_generate_task(
             traceback=traceback.format_exc(),
         )
         job_data.update({
-            "status": "FAILURE",
+            "status": "failed",
             "error": str(exc),
-            "updated_at": datetime.utcnow().isoformat() if 'datetime' in globals() else None,
+            "traceback": traceback.format_exc(),
+            "updated_at": datetime.utcnow().isoformat(),
         })
         _save_job_to_redis(self.request.id, job_data)
         raise
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
